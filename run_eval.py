@@ -2,11 +2,10 @@
 """
 SYN Benchmark Re-Evaluation Runner (gpt-6.1-sol)
 ================================================
-面向零基础同伴的一键并发评估脚本：
-- 读取 .env 配置（只需填写 API_KEY / API_BASE_URL / 并发数 / BATCH_SIZE）
+面向云端环境的一键并发评估脚本（直接使用环境默认 OpenAI API 配置，无需手动传 API）：
 - 支持 BATCH_SIZE=5（一次 System Prompt 评 5 条，输入费用直降 ~76%），解析失败自动降级单条补跑
 - 支持全局去重缓存（相同 question + answer + prediction 自动复用分数，不重复扣费）
-- 支持 --dry-run 预览任务清单、--smoke-test 5 先小规模试跑 5 条
+- 支持 --dry-run 预览任务清单
 - 多线程并发请求 + 指数退避自动重试（自动处理 429 限流与超时）
 - 每完成 1 条立即写入本地 JSONL 断点文件，随时 Ctrl+C 中断不丢进度
 - 每个 Excel 跑完后自动输出 *_score.xlsx 与 MMBench-Video 同格式 *_rating.json
@@ -29,7 +28,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from dotenv import load_dotenv
 from tqdm import tqdm
 
 try:
@@ -539,11 +537,7 @@ def str_to_bool(val: str) -> bool:
 
 
 def main() -> None:
-    load_dotenv(ROOT / ".env", override=False)
-
     parser = argparse.ArgumentParser(description="使用 gpt-6.1-sol 重新评估 ViNoiseBench-Syn 全部结果")
-    parser.add_argument("--api-base-url", default=os.getenv("API_BASE_URL", "https://hapiopen.cc/v1"))
-    parser.add_argument("--api-key", default=os.getenv("API_KEY", ""))
     parser.add_argument("--judge-model", default=os.getenv("JUDGE_MODEL", "gpt-6.1-sol"))
     parser.add_argument("--temperature", type=float, default=float(os.getenv("TEMPERATURE", "0")))
     parser.add_argument("--reasoning-effort", default=os.getenv("REASONING_EFFORT", "medium"))
@@ -579,12 +573,6 @@ def main() -> None:
         help="关闭跨文件全局去重缓存",
     )
     parser.add_argument("--dry-run", action="store_true", help="仅打印待跑文件数与预计请求数，不调用 API")
-    parser.add_argument(
-        "--smoke-test",
-        type=int,
-        default=0,
-        help="先拿第 1 个文件的前 N 条试跑（如 --smoke-test 5），验证 API 配置与批量解析是否正常",
-    )
     args = parser.parse_args()
 
     if args.batch_size < 1 or args.batch_size > 20:
@@ -611,7 +599,6 @@ def main() -> None:
     print("=" * 70)
     print(f"Judge 模型      : {args.judge_model}")
     print(f"Prompt 模式     : {args.prompt_mode} ({prompt_file.name})")
-    print(f"API Base URL    : {args.api_base_url}")
     print(f"Reasoning Effort: {args.reasoning_effort} | Temperature: {args.temperature}")
     print(f"并发线程数      : {args.concurrency} | 每批打包条数(BATCH_SIZE): {args.batch_size}")
     print(f"全局去重缓存    : {'开启' if not args.no_global_cache else '关闭'} | 最大重试: {args.max_retries}")
@@ -628,25 +615,12 @@ def main() -> None:
             print(f"  - {m}: {c} 个文件")
         return
 
-    api_key = args.api_key.strip()
-    if not api_key or "请在这里填入" in api_key:
-        print(
-            "\n[错误] 尚未配置有效的 API_KEY！\n"
-            "请先将 .env.example 复制为 .env，并填入你的 API_KEY 和 API_BASE_URL。\n",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
     if OpenAI is None:
         print("\n[错误] 尚未安装 openai 库，请先运行: pip install -r requirements.txt\n", file=sys.stderr)
         sys.exit(1)
 
-    client = OpenAI(
-        base_url=args.api_base_url.rstrip("/"),
-        api_key=api_key,
-        timeout=args.timeout,
-        max_retries=0,
-    )
+    # 直接使用当前云端环境默认的 OpenAI 客户端配置，无需手动传入 API Key / Base URL
+    client = OpenAI(timeout=args.timeout, max_retries=0)
 
     out_root = RESULTS_ROOT / f"{args.prompt_mode}_{sanitize_model_tag(args.judge_model)}"
     out_root.mkdir(parents=True, exist_ok=True)
@@ -662,36 +636,6 @@ def main() -> None:
         }
         if global_cache:
             print(f"已加载全局去重缓存: {len(global_cache):,} 条")
-
-    if args.smoke_test > 0:
-        sample = tasks[0]
-        rel = sample.relative_to(DATA_DIR)
-        smoke_dir = out_root / "_smoke_test"
-        print(f"\n[试跑模式] 使用 {rel} 的前 {args.smoke_test} 条（BATCH_SIZE={args.batch_size}）测试 API...")
-        info = evaluate_file(
-            xlsx_path=sample,
-            out_dir=smoke_dir,
-            client=client,
-            judge_model=args.judge_model,
-            single_system_prompt=single_system_prompt,
-            batch_system_prompt=batch_system_prompt,
-            prompt_mode=args.prompt_mode,
-            temperature=args.temperature,
-            reasoning_effort=args.reasoning_effort,
-            concurrency=min(args.concurrency, max(1, args.smoke_test // args.batch_size + 1)),
-            batch_size=args.batch_size,
-            max_retries=args.max_retries,
-            global_cache=None,  # 试跑不污染全局缓存
-            global_cache_path=None,
-            global_lock=global_lock,
-            limit_rows=args.smoke_test,
-        )
-        print(f"[试跑完成] {json.dumps(info, ensure_ascii=False)}")
-        if info["errors"] > 0:
-            print("[警告] 试跑存在报错，请检查 API_BASE_URL / API_KEY / REASONING_EFFORT 设置。", file=sys.stderr)
-            sys.exit(1)
-        print("[成功] API 连通性与批量评分解析正常，现在可以去掉 --smoke-test 正式运行！")
-        return
 
     total_errors = 0
     for idx, xlsx_path in enumerate(tasks, 1):
