@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 import pandas as pd
 
-from run_eval import compute_dimension_rating, sanitize_model_tag
+from eval_common import compute_dimension_rating, sanitize_model_tag
 
 
 _UNAVAILABLE = {"inference_failed", "missing_prediction"}
