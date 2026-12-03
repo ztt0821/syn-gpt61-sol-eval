@@ -7,7 +7,7 @@
 > - `JUDGE_MODEL=gpt-6.1-sol`、`PROMPT_MODE=real_0_5`（与 ViNoiseBench-Real 完全一致的 0–5 评分 Prompt）
 > - `BATCH_SIZE=5`：每次请求评 5 条，解析失败或漏条自动降级为单条重跑
 > - `ENABLE_GLOBAL_CACHE=true`：跨文件全局去重缓存（约 42.4% 重复预测直接复用分数，实际约 8.5 万次请求）
-> - `CONCURRENCY=16`、`RUN_RATIOS=0.9`（默认跑 10 个模型的 `origin` + `0.9` 主实验共 369 个文件）
+> - `CONCURRENCY=16`、`RUN_RATIOS=0.9`（默认跑 12 个模型的 `origin` + `0.9` 主实验共 432 个文件：10 个历史模型全齐 + `VideoLLaMA3-2B` 37/37 + `VideoLLaMA3-7B` 24/37）
 
 ---
 
@@ -15,7 +15,7 @@
 
 ```bash
 pip install -r requirements.txt
-python run_eval.py --dry-run          # 确认扫描到 369 个文件
+python run_eval.py --dry-run          # 确认扫描到 432 个文件
 python -u run_eval.py                 # 直接全量运行（建议在 tmux 或 nohup 后台运行）
 python summarize_results.py           # 跑完后生成汇总总表 summary_all.csv 与 summary_pivot_overall.xlsx
 ```
