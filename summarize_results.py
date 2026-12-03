@@ -17,6 +17,48 @@ ROOT = Path(__file__).resolve().parent
 RESULTS_ROOT = ROOT / "results"
 
 
+def unified_row(data, model, condition, filename):
+    row = {"model": model, "condition": condition, "file": filename, "judge_model": data["judge_model"]}
+    groups_by_type = [("closed", "by_subtype"), ("open", "by_type")]
+    if data["prompt_mode"] == "unified_all_0_5":
+        groups_by_type.append(("closed_gpt", "by_subtype"))
+        row["prompt_mode"] = data["prompt_mode"]
+        if "batch_size" in data:
+            row["batch_size"] = data["batch_size"]
+    for route, key in groups_by_type:
+        groups = {"overall": data[route]["overall"], **data[route][key]}
+        for group, stats in groups.items():
+            row.update({f"{route}_{group}_{stat}": value for stat, value in stats.items()})
+    return row
+
+
+def write_unified_tables(target, rows):
+    df = pd.DataFrame(rows).sort_values(["model", "condition", "file"])
+    csv_out = target / "summary_all.csv"
+    xlsx_out = target / "summary_pivot_overall.xlsx"
+    df.to_csv(csv_out, index=False, encoding="utf-8-sig")
+    # Use the pooled QA counts if a condition has more than one completed workbook.
+    metrics = {
+        "closed_acc": ("closed_overall_correct", "closed_overall_denominator"),
+        "closed_unparsed_rate": ("closed_overall_unparsed", "closed_overall_denominator"),
+        "open_gpt_score": ("open_overall_score_sum", "open_overall_scored"),
+    }
+    if "closed_gpt_overall_scored" in df:
+        metrics["closed_gpt_score"] = ("closed_gpt_overall_score_sum", "closed_gpt_overall_scored")
+    grouping = ["judge_model", "model", "condition"]
+    if "batch_size" in df:
+        grouping.insert(1, "batch_size")
+    with pd.ExcelWriter(xlsx_out, engine="openpyxl") as writer:
+        for metric, (numerator, denominator) in metrics.items():
+            totals = df.groupby(grouping, dropna=False)[[numerator, denominator]].sum()
+            values = totals[numerator].div(totals[denominator].where(totals[denominator] > 0))
+            pivot = values.unstack("condition")
+            if "origin" in pivot.columns:
+                pivot = pivot[["origin", *[c for c in pivot.columns if c != "origin"]]]
+            pivot.to_excel(writer, sheet_name=metric)
+    print(f"已汇总 {len(df)} 个完整统一评分文件。明细 {csv_out}，透视表 {xlsx_out}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="汇总 SYN 重新评估结果")
     parser.add_argument(
@@ -46,13 +88,18 @@ def main() -> None:
         print(f"在 {target} 下未找到任何 *_rating.json 文件。")
         return
 
-    rows = []
+    rows, unified = [], []
     for rpath in rating_files:
         rel = rpath.relative_to(target)
-        if len(rel.parts) < 3 or rel.parts[0].startswith("_"):
+        if len(rel.parts) < 3 or any(part.startswith("_") for part in rel.parts[:-1]):
             continue
         model, cond = rel.parts[0], rel.parts[1]
         data = json.loads(rpath.read_text(encoding="utf-8"))
+        if data.get("sample"):
+            continue
+        if data.get("prompt_mode") in {"unified_0_5", "unified_all_0_5"}:
+            unified.append(unified_row(data, model, cond, rpath.name))
+            continue
         coarse = data.get("coarse_valid", {})
         rec = {
             "model": model,
@@ -66,6 +113,15 @@ def main() -> None:
             rec[dim] = pd.to_numeric(coarse.get(dim), errors="coerce")
         rows.append(rec)
 
+    unified_modes = {row.get("prompt_mode", "unified_0_5") for row in unified}
+    if (unified and rows) or len(unified_modes) > 1:
+        parser.error("该目录包含多个评分方案，请用 --results-dir 选择一个方案的结果子目录。")
+    if unified:
+        write_unified_tables(target, unified)
+        return
+    if not rows:
+        print(f"在 {target} 下未找到完整结果。")
+        return
     df = pd.DataFrame(rows).sort_values(["model", "condition", "file"])
     csv_out = target / "summary_all.csv"
     df.to_csv(csv_out, index=False, encoding="utf-8-sig")

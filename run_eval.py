@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""
-SYN Benchmark Re-Evaluation Runner (gpt-6.1-sol)
-================================================
-面向云端环境的一键并发评估脚本（直接使用环境默认 OpenAI API 配置，无需手动传 API）：
-- 支持 BATCH_SIZE=5（一次 System Prompt 评 5 条，输入费用直降 ~76%），解析失败自动降级单条补跑
-- 支持全局去重缓存（相同 question + answer + prediction 自动复用分数，不重复扣费）
-- 支持 --dry-run 预览任务清单
-- 多线程并发请求 + 指数退避自动重试（自动处理 429 限流与超时）
-- 每完成 1 条立即写入本地 JSONL 断点文件，随时 Ctrl+C 中断不丢进度
-- 每个 Excel 跑完后自动输出 *_score.xlsx 与 MMBench-Video 同格式 *_rating.json
-"""
+"""ViNoiseBench-Syn evaluation. Default: active Codex session. Optional API: run_eval.py api."""
 
 from __future__ import annotations
 
@@ -24,21 +14,15 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
-from tqdm import tqdm
 
-from judge_input import (
-    build_batch_system_prompt, build_batch_user_prompt, build_single_user_prompt,
-    get_annotation, load_annotations,
-)
+from judge_input import build_single_user_prompt, read_system_prompt
 
-try:
+if TYPE_CHECKING:
     from openai import OpenAI
-except ImportError:
-    OpenAI = None  # type: ignore[assignment,misc]
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data" / "syn_predictions"
@@ -89,52 +73,16 @@ def is_failed_inference(prediction: str) -> bool:
     )
 
 
-def format_item_prompt(item: dict[str, Any], prompt_mode: str) -> str:
-    return build_single_user_prompt(
-        item["question"], item["answer"], item["prediction"], prompt_mode,
-        question_type=item.get("question_type"), keypoints=item.get("keypoints"),
-    )
-
-
-def parse_single_score(raw_text: str, max_score: int) -> int:
+def parse_score(raw_text: str, max_score: int) -> int:
     text = raw_text.strip()
     m = re.fullmatch(rf"\s*([0-{max_score}])\s*", text)
     if m:
         return int(m.group(1))
+    # 兼容极少数带 "Score: 4" 或 "**4**" 的回复
     m2 = re.fullmatch(rf"(?i)(?:score\s*[:=]\s*)?\*?\*?([0-{max_score}])\*?\*?\.?", text)
     if m2:
         return int(m2.group(1))
     raise ValueError(f"Judge 返回格式不是 0-{max_score} 的单个整数: {raw_text!r}")
-
-
-def parse_batch_scores(raw_text: str, expected_ids: list[str], max_score: int) -> dict[str, int]:
-    text = raw_text.strip()
-    # 兼容模型偶尔输出 ```json ... ``` 围栏
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
-    if fence:
-        text = fence.group(1).strip()
-    else:
-        brace_start = text.find("{")
-        brace_end = text.rfind("}")
-        if brace_start != -1 and brace_end > brace_start:
-            text = text[brace_start : brace_end + 1]
-
-    obj = json.loads(text)
-    if not isinstance(obj, dict):
-        raise ValueError("Batch 返回不是 JSON 对象")
-    mapping = obj.get("scores", obj)
-    if not isinstance(mapping, dict):
-        raise ValueError("Batch 返回的 scores 字段不是字典")
-
-    parsed: dict[str, int] = {}
-    for eid in expected_ids:
-        if eid not in mapping:
-            raise ValueError(f"Batch 返回缺少 id={eid}")
-        val = mapping[eid]
-        if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val <= max_score):
-            raise ValueError(f"Batch 中 id={eid} 的分数无效: {val!r}")
-        parsed[eid] = val
-    return parsed
 
 
 def compute_dimension_rating(df: pd.DataFrame) -> dict[str, dict[str, str]]:
@@ -178,18 +126,18 @@ def compute_dimension_rating(df: pd.DataFrame) -> dict[str, dict[str, str]]:
     }
 
 
-def load_jsonl_map(path: Path, key_field: str) -> dict[str, dict[str, Any]]:
+def load_progress(progress_path: Path) -> dict[str, dict[str, Any]]:
     cache: dict[str, dict[str, Any]] = {}
-    if not path.exists():
+    if not progress_path.exists():
         return cache
-    with path.open("r", encoding="utf-8") as f:
+    with progress_path.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             try:
                 rec = json.loads(line)
-                key = str(rec[key_field])
+                key = str(rec["row_id"])
                 cache[key] = rec
             except Exception:
                 continue
@@ -209,6 +157,7 @@ def discover_tasks(models_filter: list[str] | None, run_ratios: str) -> list[Pat
         if models_filter and model not in models_filter:
             continue
         if run_ratios != "all":
+            # 保留 origin 以及指定 ratio（默认 0.9）
             if cond != "origin" and f"_{run_ratios}.xlsx" not in fname:
                 continue
         selected.append(p)
@@ -245,93 +194,14 @@ def score_single_item(
         try:
             resp = client.chat.completions.create(**kwargs)
             content = (resp.choices[0].message.content or "").strip()
-            score = parse_single_score(content, max_score)
+            score = parse_score(content, max_score)
             return score, "ok", content
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
             if attempt < max_retries:
-                time.sleep(min(2.0 ** attempt, 30.0))
+                sleep_sec = min(2.0 ** attempt, 30.0)
+                time.sleep(sleep_sec)
     return None, f"error: {last_err[:300]}", ""
-
-
-def score_batch_or_fallback(
-    client: OpenAI,
-    judge_model: str,
-    single_system_prompt: str,
-    batch_system_prompt: str,
-    items: list[dict[str, Any]],
-    prompt_mode: str,
-    temperature: float,
-    reasoning_effort: str,
-    max_score: int,
-    max_retries: int,
-) -> list[dict[str, Any]]:
-    # 单条直接走单条模式
-    if len(items) == 1:
-        it = items[0]
-        up = format_item_prompt(it, prompt_mode)
-        score, status, raw = score_single_item(
-            client, judge_model, single_system_prompt, up, temperature, reasoning_effort, max_score, max_retries
-        )
-        return [{
-            "row_id": it["row_id"],
-            "pred_hash": it["pred_hash"],
-            "score": score,
-            "score_status": status,
-            "raw_response": raw,
-        }]
-
-    # 多条打包模式
-    expected_ids = [it["row_id"] for it in items]
-    user_prompt = build_batch_user_prompt(items, prompt_mode)
-    kwargs: dict[str, Any] = {
-        "model": judge_model,
-        "messages": [
-            {"role": "system", "content": batch_system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": temperature,
-    }
-    if reasoning_effort and reasoning_effort.lower() != "none":
-        kwargs["reasoning_effort"] = reasoning_effort
-
-    batch_attempts = min(max_retries, 3)
-    for attempt in range(1, batch_attempts + 1):
-        try:
-            resp = client.chat.completions.create(**kwargs)
-            content = (resp.choices[0].message.content or "").strip()
-            parsed = parse_batch_scores(content, expected_ids, max_score)
-            return [
-                {
-                    "row_id": it["row_id"],
-                    "pred_hash": it["pred_hash"],
-                    "score": parsed[it["row_id"]],
-                    "score_status": "ok_batch",
-                    "raw_response": str(parsed[it["row_id"]]),
-                }
-                for it in items
-            ]
-        except Exception:
-            if attempt < batch_attempts:
-                time.sleep(min(2.0 ** attempt, 20.0))
-
-    # 若整批多次重试仍解析失败或漏条，自动降级为单条逐个补跑，确保零漏评、零错位
-    fallback_out: list[dict[str, Any]] = []
-    for it in items:
-        up = format_item_prompt(it, prompt_mode)
-        score, status, raw = score_single_item(
-            client, judge_model, single_system_prompt, up, temperature, reasoning_effort, max_score, max_retries
-        )
-        if status == "ok":
-            status = "ok_fallback_single"
-        fallback_out.append({
-            "row_id": it["row_id"],
-            "pred_hash": it["pred_hash"],
-            "score": score,
-            "score_status": status,
-            "raw_response": raw,
-        })
-    return fallback_out
 
 
 def evaluate_file(
@@ -339,24 +209,17 @@ def evaluate_file(
     out_dir: Path,
     client: OpenAI,
     judge_model: str,
-    single_system_prompt: str,
-    batch_system_prompt: str,
+    system_prompt: str,
     prompt_mode: str,
     temperature: float,
     reasoning_effort: str,
     concurrency: int,
-    batch_size: int,
     max_retries: int,
-    global_cache: dict[str, int] | None,
-    global_cache_path: Path | None,
-    global_lock: threading.Lock,
     limit_rows: int | None = None,
 ) -> dict[str, Any]:
-    # Accept the original CLI spelling used in existing jobs.
-    if prompt_mode == "real_0_5":
-        prompt_mode = "unified_all_0_5"
-    annotated = prompt_mode == "unified_all_0_5"
-    max_score = 5 if annotated else 3
+    from tqdm import tqdm
+
+    max_score = 5 if prompt_mode == "real_0_5" else 3
     judge_tag = sanitize_model_tag(judge_model)
     stem = xlsx_path.stem
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -365,46 +228,37 @@ def evaluate_file(
     score_xlsx_path = out_dir / f"{stem}_{judge_tag}_score.xlsx"
     rating_json_path = out_dir / f"{stem}_{judge_tag}_rating.json"
 
-    if annotated:
-        fields = ("index", "video", "question", "answer", "prediction")
-        df = pd.read_excel(xlsx_path, dtype={col: str for col in fields}, keep_default_na=False)
-        if set(fields) - set(df.columns) or df["index"].duplicated().any():
-            raise ValueError(f"Expected the five QA/prediction columns and unique question IDs in {xlsx_path}.")
-        annotations = load_annotations()
-        policy_hash = sha256_text(single_system_prompt + "\n" + batch_system_prompt)
-    else:
-        df = pd.read_excel(xlsx_path)
+    df = pd.read_excel(xlsx_path)
     if limit_rows is not None:
         df = df.iloc[:limit_rows].copy()
 
-    file_cache = load_jsonl_map(progress_path, "row_id")
-    file_lock = threading.Lock()
+    cache = load_progress(progress_path)
+    lock = threading.Lock()
 
+    # 准备待评测条目
     results: dict[str, dict[str, Any]] = {}
-    pending_items: list[dict[str, Any]] = []
-    cache_hits = 0
+    pending_jobs: list[tuple[str, str, str]] = []
+    config_hash = sha256_text(json.dumps([
+        str(client.base_url), judge_model, prompt_mode, system_prompt, temperature, reasoning_effort,
+    ], ensure_ascii=False))
 
     for row_pos, row in df.iterrows():
         row_id = str(row.get("index", row_pos))
         question = as_text(row.get("question"))
         answer = as_text(row.get("answer"))
         prediction = as_text(row.get("prediction"))
-        item = {"row_id": row_id, "question": question, "answer": answer, "prediction": prediction}
-        if annotated:
-            annotation = get_annotation(row, annotations)
-            item.update(question_type=annotation["question_type"], keypoints=annotation["keypoints"])
-            pred_hash = sha256_text(policy_hash + "\n" + format_item_prompt(item, prompt_mode))
-        else:
-            pred_hash = sha256_text(f"{question}\n{answer}\n{prediction}")
-        item["pred_hash"] = pred_hash
+        if prompt_mode == "syn_0_3":
+            question, answer = row["question"], row["answer"]
+            prediction = "" if pd.isna(row["prediction"]) else str(row["prediction"])
+        user_prompt = build_single_user_prompt(question, answer, prediction, prompt_mode)
+        pred_hash = sha256_text(config_hash + user_prompt)
 
-        cached = file_cache.get(row_id)
+        cached = cache.get(row_id)
         if cached and cached.get("pred_hash") == pred_hash and isinstance(cached.get("score"), int):
             results[row_id] = cached
-            cache_hits += 1
             continue
 
-        if is_failed_inference(prediction):
+        if prompt_mode == "real_0_5" and is_failed_inference(prediction):
             results[row_id] = {
                 "row_id": row_id,
                 "pred_hash": pred_hash,
@@ -424,68 +278,45 @@ def evaluate_file(
             }
             continue
 
-        if global_cache is not None and pred_hash in global_cache:
-            rec = {
-                "row_id": row_id,
-                "pred_hash": pred_hash,
-                "score": global_cache[pred_hash],
-                "score_status": "global_cache_hit",
-                "raw_response": str(global_cache[pred_hash]),
-            }
-            results[row_id] = rec
-            cache_hits += 1
-            continue
+        pending_jobs.append((row_id, pred_hash, user_prompt))
 
-        pending_items.append(item)
-
-    # 将待评测条目按 batch_size 切分；同批内避免相同 row_id（已保证）
-    batches = [pending_items[i : i + batch_size] for i in range(0, len(pending_items), batch_size)]
-
-    if batches:
+    if pending_jobs:
         with progress_path.open("a", encoding="utf-8") as prog_f:
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
                 future_map = {
                     pool.submit(
-                        score_batch_or_fallback,
+                        score_single_item,
                         client,
                         judge_model,
-                        single_system_prompt,
-                        batch_system_prompt,
-                        batch,
-                        prompt_mode,
+                        system_prompt,
+                        user_prompt,
                         temperature,
                         reasoning_effort,
                         max_score,
                         max_retries,
-                    ): batch
-                    for batch in batches
+                    ): (row_id, pred_hash)
+                    for row_id, pred_hash, user_prompt in pending_jobs
                 }
                 desc = f"{xlsx_path.parent.parent.name}/{xlsx_path.parent.name}"
-                pbar = tqdm(total=len(pending_items), desc=desc, leave=False)
-                for fut in as_completed(future_map):
-                    batch_recs = fut.result()
-                    for rec in batch_recs:
-                        results[rec["row_id"]] = rec
-                        if isinstance(rec.get("score"), int):
-                            with file_lock:
-                                prog_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                                prog_f.flush()
-                            if global_cache is not None and global_cache_path is not None:
-                                with global_lock:
-                                    if rec["pred_hash"] not in global_cache:
-                                        global_cache[rec["pred_hash"]] = rec["score"]
-                                        with global_cache_path.open("a", encoding="utf-8") as gf:
-                                            gf.write(
-                                                json.dumps(
-                                                    {"pred_hash": rec["pred_hash"], "score": rec["score"]},
-                                                    ensure_ascii=False,
-                                                )
-                                                + "\n"
-                                            )
-                    pbar.update(len(batch_recs))
-                pbar.close()
+                for fut in tqdm(as_completed(future_map), total=len(future_map), desc=desc, leave=False):
+                    row_id, pred_hash = future_map[fut]
+                    score, status, raw = fut.result()
+                    rec = {
+                        "row_id": row_id,
+                        "pred_hash": pred_hash,
+                        "score": score,
+                        "score_status": status,
+                        "raw_response": raw,
+                    }
+                    results[row_id] = rec
+                    if isinstance(score, int):
+                        with lock:
+                            prog_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                            prog_f.flush()
 
-    scores_col, status_col, raw_col = [], [], []
+    scores_col = []
+    status_col = []
+    raw_col = []
     for row_pos, row in df.iterrows():
         row_id = str(row.get("index", row_pos))
         rec = results.get(row_id, {})
@@ -494,6 +325,9 @@ def evaluate_file(
         raw_col.append(rec.get("raw_response", ""))
 
     df["score"] = scores_col
+    valid_cnt = sum(score is not None and score >= 0 for score in scores_col)
+    if prompt_mode == "syn_0_3":
+        df["score"] = df["score"].fillna(-1).astype(int)
     df["score_status"] = status_col
     df["raw_response"] = raw_col
 
@@ -506,42 +340,39 @@ def evaluate_file(
     else:
         rating = compute_dimension_rating(df)
 
-    valid_cnt = int(df["score"].notna().sum())
     err_cnt = sum(1 for s in status_col if str(s).startswith("error:"))
     return {
         "file": str(xlsx_path.relative_to(DATA_DIR)),
         "total": len(df),
         "valid": valid_cnt,
-        "cached": cache_hits,
-        "api_items": len(pending_items),
         "errors": err_cnt,
         "overall": rating["coarse_valid"]["Overall"],
     }
 
 
-def str_to_bool(val: str) -> bool:
-    return val.strip().lower() in ("1", "true", "yes", "on")
-
-
 def main() -> None:
+    from dotenv import load_dotenv
+    try:
+        from openai import OpenAI
+    except ImportError:
+        OpenAI = None
+
+    load_dotenv(ROOT / ".env", override=False)
+
     parser = argparse.ArgumentParser(description="使用 gpt-6.1-sol 重新评估 ViNoiseBench-Syn 全部结果")
+    parser.add_argument("--api-base-url", default=os.getenv("API_BASE_URL", "https://hapiopen.cc/v1"))
+    parser.add_argument("--api-key", default=os.getenv("API_KEY", ""))
     parser.add_argument("--judge-model", default=os.getenv("JUDGE_MODEL", "gpt-6.1-sol"))
     parser.add_argument("--temperature", type=float, default=float(os.getenv("TEMPERATURE", "0")))
     parser.add_argument("--reasoning-effort", default=os.getenv("REASONING_EFFORT", "medium"))
     parser.add_argument("--concurrency", type=int, default=int(os.getenv("CONCURRENCY", "16")))
-    parser.add_argument(
-        "--batch-size",
-        type=int,
-        default=int(os.getenv("BATCH_SIZE", "5")),
-        help="每次 API 请求打包评测的题目条数（默认 5，设为 1 即逐条评测）",
-    )
     parser.add_argument("--max-retries", type=int, default=int(os.getenv("MAX_RETRIES", "5")))
     parser.add_argument("--timeout", type=float, default=float(os.getenv("REQUEST_TIMEOUT", "180")))
     parser.add_argument(
         "--prompt-mode",
-        choices=["unified_all_0_5", "real_0_5", "syn_0_3"],
-        default=os.getenv("PROMPT_MODE", "unified_all_0_5"),
-        help="unified_all_0_5（默认）使用题型和开放题要点；real_0_5 为兼容别名；syn_0_3 使用历史规则",
+        choices=["real_0_5", "syn_0_3"],
+        default=os.getenv("PROMPT_MODE", "syn_0_3"),
+        help="syn_0_3=原版MMBench-Video 0-3分prompt（默认）；real_0_5=Real 0-5分prompt",
     )
     parser.add_argument(
         "--ratios",
@@ -553,17 +384,14 @@ def main() -> None:
         default=os.getenv("MODELS", ""),
         help="可选，指定只跑部分模型，英文逗号分隔，如 Chat-UniVi-7B,GPT4o_20240806",
     )
-    parser.add_argument(
-        "--no-global-cache",
-        action="store_true",
-        default=not str_to_bool(os.getenv("ENABLE_GLOBAL_CACHE", "true")),
-        help="关闭跨文件全局去重缓存",
-    )
     parser.add_argument("--dry-run", action="store_true", help="仅打印待跑文件数与预计请求数，不调用 API")
+    parser.add_argument(
+        "--smoke-test",
+        type=int,
+        default=0,
+        help="先拿第 1 个文件的前 N 条试跑（如 --smoke-test 5），验证 API 配置是否正常",
+    )
     args = parser.parse_args()
-
-    if args.batch_size < 1 or args.batch_size > 20:
-        parser.error("--batch-size 建议设置在 1 到 20 之间（推荐 5）")
 
     models_filter = [m.strip() for m in args.models.split(",") if m.strip()] or None
     tasks = discover_tasks(models_filter, args.ratios)
@@ -571,29 +399,21 @@ def main() -> None:
         print("未匹配到任何待评估 Excel 文件，请检查 --models 或 --ratios 参数。", file=sys.stderr)
         sys.exit(1)
 
-    if args.prompt_mode == "real_0_5":
-        args.prompt_mode = "unified_all_0_5"
-    max_score = 3 if args.prompt_mode == "syn_0_3" else 5
     prompt_file = (
         PROMPTS_DIR / "real_judge_prompt_0_5.txt"
-        if args.prompt_mode == "unified_all_0_5"
+        if args.prompt_mode == "real_0_5"
         else PROMPTS_DIR / "syn_mmbench_prompt_0_3.txt"
     )
-    single_system_prompt = prompt_file.read_text(encoding="utf-8").strip()
-    batch_system_prompt = build_batch_system_prompt(single_system_prompt, max_score)
+    system_prompt = read_system_prompt(PROMPTS_DIR, args.prompt_mode)
 
-    est_items = len(tasks) * 1998
-    est_calls = (est_items + args.batch_size - 1) // args.batch_size
-
-    print("=" * 70)
+    print("=" * 68)
     print(f"Judge 模型      : {args.judge_model}")
     print(f"Prompt 模式     : {args.prompt_mode} ({prompt_file.name})")
+    print(f"API Base URL    : {args.api_base_url}")
     print(f"Reasoning Effort: {args.reasoning_effort} | Temperature: {args.temperature}")
-    print(f"并发线程数      : {args.concurrency} | 每批打包条数(BATCH_SIZE): {args.batch_size}")
-    print(f"全局去重缓存    : {'开启' if not args.no_global_cache else '关闭'} | 最大重试: {args.max_retries}")
+    print(f"并发线程数      : {args.concurrency} | 最大重试: {args.max_retries}")
     print(f"待评估文件数    : {len(tasks)} 个 (ratios={args.ratios})")
-    print(f"预计总题目数    : ~{est_items:,} 条 -> 约 {est_calls:,} 次 API 调用（去重后更少）")
-    print("=" * 70)
+    print("=" * 68)
 
     if args.dry_run:
         by_model: dict[str, int] = {}
@@ -602,29 +422,55 @@ def main() -> None:
             by_model[m] = by_model.get(m, 0) + 1
         for m, c in sorted(by_model.items()):
             print(f"  - {m}: {c} 个文件")
+        print(f"预计总题目数约 {len(tasks) * 1998:,} 条（实际按各文件行数及断点缓存扣减）。")
         return
+
+    api_key = args.api_key.strip()
+    if not api_key or "请在这里填入" in api_key:
+        print(
+            "\n[错误] 尚未配置有效的 API_KEY！\n"
+            "请先将 .env.example 复制为 .env，并填入你的 API_KEY 和 API_BASE_URL。\n",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     if OpenAI is None:
         print("\n[错误] 尚未安装 openai 库，请先运行: pip install -r requirements.txt\n", file=sys.stderr)
         sys.exit(1)
 
-    # 直接使用当前云端环境默认的 OpenAI 客户端配置，无需手动传入 API Key / Base URL
-    client = OpenAI(timeout=args.timeout, max_retries=0)
+    client = OpenAI(
+        base_url=args.api_base_url.rstrip("/"),
+        api_key=api_key,
+        timeout=args.timeout,
+        max_retries=0,
+    )
 
     out_root = RESULTS_ROOT / f"{args.prompt_mode}_{sanitize_model_tag(args.judge_model)}"
-    out_root.mkdir(parents=True, exist_ok=True)
 
-    global_lock = threading.Lock()
-    global_cache: dict[str, int] | None = None
-    global_cache_path: Path | None = None
-    if not args.no_global_cache:
-        global_cache_path = out_root / "_global_cache.jsonl"
-        raw_gc = load_jsonl_map(global_cache_path, "pred_hash")
-        global_cache = {
-            k: int(v["score"]) for k, v in raw_gc.items() if isinstance(v.get("score"), int)
-        }
-        if global_cache:
-            print(f"已加载全局去重缓存: {len(global_cache):,} 条")
+    if args.smoke_test > 0:
+        sample = tasks[0]
+        rel = sample.relative_to(DATA_DIR)
+        smoke_dir = out_root / "_smoke_test"
+        print(f"\n[试跑模式] 使用 {rel} 的前 {args.smoke_test} 条测试 API 连通性...")
+        info = evaluate_file(
+            xlsx_path=sample,
+            out_dir=smoke_dir,
+            client=client,
+            judge_model=args.judge_model,
+            system_prompt=system_prompt,
+            prompt_mode=args.prompt_mode,
+            temperature=args.temperature,
+            reasoning_effort=args.reasoning_effort,
+            concurrency=min(args.concurrency, args.smoke_test),
+            max_retries=args.max_retries,
+            limit_rows=args.smoke_test,
+        )
+        print(f"[试跑完成] {json.dumps(info, ensure_ascii=False)}")
+        if info["errors"] > 0:
+            print("[警告] 试跑存在报错，请检查 API_BASE_URL / API_KEY / REASONING_EFFORT 设置。", file=sys.stderr)
+            sys.exit(1)
+        print("[成功] API 连通性与评分解析正常，现在可以去掉 --smoke-test 正式运行！")
+        return
 
     total_errors = 0
     for idx, xlsx_path in enumerate(tasks, 1):
@@ -637,24 +483,18 @@ def main() -> None:
             out_dir=out_dir,
             client=client,
             judge_model=args.judge_model,
-            single_system_prompt=single_system_prompt,
-            batch_system_prompt=batch_system_prompt,
+            system_prompt=system_prompt,
             prompt_mode=args.prompt_mode,
             temperature=args.temperature,
             reasoning_effort=args.reasoning_effort,
             concurrency=args.concurrency,
-            batch_size=args.batch_size,
             max_retries=args.max_retries,
-            global_cache=global_cache,
-            global_cache_path=global_cache_path,
-            global_lock=global_lock,
         )
         elapsed = time.monotonic() - t0
         total_errors += info["errors"]
         print(
             f"[{idx:3d}/{len(tasks)}] {rel} | valid={info['valid']}/{info['total']} "
-            f"| cached={info['cached']} | api={info['api_items']} | errors={info['errors']} "
-            f"| Overall={info['overall']} | {elapsed:.1f}s",
+            f"| errors={info['errors']} | Overall={info['overall']} | {elapsed:.1f}s",
             flush=True,
         )
 
@@ -664,4 +504,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["api"]:
+        del sys.argv[1]
+        main()
+    else:
+        from codex_eval import cli
+        cli()
