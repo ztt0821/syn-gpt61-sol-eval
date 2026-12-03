@@ -1,1 +1,1 @@
-DEFAULT_BACKEND = "codex"
+DEFAULT_BACKEND = "api"
