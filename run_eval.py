@@ -30,6 +30,11 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
+from judge_input import (
+    build_batch_system_prompt, build_batch_user_prompt, build_single_user_prompt,
+    get_annotation, load_annotations,
+)
+
 try:
     from openai import OpenAI
 except ImportError:
@@ -84,42 +89,11 @@ def is_failed_inference(prediction: str) -> bool:
     )
 
 
-def build_single_user_prompt(question: str, answer: str, prediction: str, prompt_mode: str) -> str:
-    if prompt_mode == "real_0_5":
-        return (
-            f"Question: {question}\n"
-            f"Ground truth: {answer}\n"
-            f"Prediction: {prediction}\n"
-            f"Score:"
-        )
-    return (
-        f"Question: {question}\n"
-        f"Groundtruth answer: {answer}\n"
-        f"Candidate answer: {prediction}\n"
-        f"Your response: "
+def format_item_prompt(item: dict[str, Any], prompt_mode: str) -> str:
+    return build_single_user_prompt(
+        item["question"], item["answer"], item["prediction"], prompt_mode,
+        question_type=item.get("question_type"), keypoints=item.get("keypoints"),
     )
-
-
-def build_batch_system_prompt(base_system_prompt: str, max_score: int) -> str:
-    addendum = (
-        "\n\nBATCH EVALUATION MODE (OVERRIDES SINGLE-INTEGER OUTPUT FORMAT ONLY)\n"
-        "You will be given multiple independent items labeled with unique string IDs. "
-        "Apply the exact rubric above independently to each item without letting one item's score influence another.\n"
-        f"Return ONLY a single valid JSON object mapping each item ID to its integer score (0 to {max_score}), "
-        "with NO markdown fences, NO commentary, and NO extra keys:\n"
-        '{"scores": {"<id_1>": 5, "<id_2>": 0}}'
-    )
-    return base_system_prompt.rstrip() + addendum
-
-
-def build_batch_user_prompt(items: list[dict[str, str]], prompt_mode: str) -> str:
-    blocks = []
-    for item in items:
-        body = build_single_user_prompt(
-            item["question"], item["answer"], item["prediction"], prompt_mode
-        )
-        blocks.append(f"=== ITEM id={item['row_id']} ===\n{body}")
-    return "\n\n".join(blocks)
 
 
 def parse_single_score(raw_text: str, max_score: int) -> int:
@@ -285,7 +259,7 @@ def score_batch_or_fallback(
     judge_model: str,
     single_system_prompt: str,
     batch_system_prompt: str,
-    items: list[dict[str, str]],
+    items: list[dict[str, Any]],
     prompt_mode: str,
     temperature: float,
     reasoning_effort: str,
@@ -295,7 +269,7 @@ def score_batch_or_fallback(
     # 单条直接走单条模式
     if len(items) == 1:
         it = items[0]
-        up = build_single_user_prompt(it["question"], it["answer"], it["prediction"], prompt_mode)
+        up = format_item_prompt(it, prompt_mode)
         score, status, raw = score_single_item(
             client, judge_model, single_system_prompt, up, temperature, reasoning_effort, max_score, max_retries
         )
@@ -344,7 +318,7 @@ def score_batch_or_fallback(
     # 若整批多次重试仍解析失败或漏条，自动降级为单条逐个补跑，确保零漏评、零错位
     fallback_out: list[dict[str, Any]] = []
     for it in items:
-        up = build_single_user_prompt(it["question"], it["answer"], it["prediction"], prompt_mode)
+        up = format_item_prompt(it, prompt_mode)
         score, status, raw = score_single_item(
             client, judge_model, single_system_prompt, up, temperature, reasoning_effort, max_score, max_retries
         )
@@ -378,7 +352,11 @@ def evaluate_file(
     global_lock: threading.Lock,
     limit_rows: int | None = None,
 ) -> dict[str, Any]:
-    max_score = 5 if prompt_mode == "real_0_5" else 3
+    # Accept the original CLI spelling used in existing jobs.
+    if prompt_mode == "real_0_5":
+        prompt_mode = "unified_all_0_5"
+    annotated = prompt_mode == "unified_all_0_5"
+    max_score = 5 if annotated else 3
     judge_tag = sanitize_model_tag(judge_model)
     stem = xlsx_path.stem
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -387,7 +365,15 @@ def evaluate_file(
     score_xlsx_path = out_dir / f"{stem}_{judge_tag}_score.xlsx"
     rating_json_path = out_dir / f"{stem}_{judge_tag}_rating.json"
 
-    df = pd.read_excel(xlsx_path)
+    if annotated:
+        fields = ("index", "video", "question", "answer", "prediction")
+        df = pd.read_excel(xlsx_path, dtype={col: str for col in fields}, keep_default_na=False)
+        if set(fields) - set(df.columns) or df["index"].duplicated().any():
+            raise ValueError(f"Expected the five QA/prediction columns and unique question IDs in {xlsx_path}.")
+        annotations = load_annotations()
+        policy_hash = sha256_text(single_system_prompt + "\n" + batch_system_prompt)
+    else:
+        df = pd.read_excel(xlsx_path)
     if limit_rows is not None:
         df = df.iloc[:limit_rows].copy()
 
@@ -395,7 +381,7 @@ def evaluate_file(
     file_lock = threading.Lock()
 
     results: dict[str, dict[str, Any]] = {}
-    pending_items: list[dict[str, str]] = []
+    pending_items: list[dict[str, Any]] = []
     cache_hits = 0
 
     for row_pos, row in df.iterrows():
@@ -403,7 +389,14 @@ def evaluate_file(
         question = as_text(row.get("question"))
         answer = as_text(row.get("answer"))
         prediction = as_text(row.get("prediction"))
-        pred_hash = sha256_text(f"{question}\n{answer}\n{prediction}")
+        item = {"row_id": row_id, "question": question, "answer": answer, "prediction": prediction}
+        if annotated:
+            annotation = get_annotation(row, annotations)
+            item.update(question_type=annotation["question_type"], keypoints=annotation["keypoints"])
+            pred_hash = sha256_text(policy_hash + "\n" + format_item_prompt(item, prompt_mode))
+        else:
+            pred_hash = sha256_text(f"{question}\n{answer}\n{prediction}")
+        item["pred_hash"] = pred_hash
 
         cached = file_cache.get(row_id)
         if cached and cached.get("pred_hash") == pred_hash and isinstance(cached.get("score"), int):
@@ -443,13 +436,7 @@ def evaluate_file(
             cache_hits += 1
             continue
 
-        pending_items.append({
-            "row_id": row_id,
-            "pred_hash": pred_hash,
-            "question": question,
-            "answer": answer,
-            "prediction": prediction,
-        })
+        pending_items.append(item)
 
     # 将待评测条目按 batch_size 切分；同批内避免相同 row_id（已保证）
     batches = [pending_items[i : i + batch_size] for i in range(0, len(pending_items), batch_size)]
@@ -552,9 +539,9 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=float(os.getenv("REQUEST_TIMEOUT", "180")))
     parser.add_argument(
         "--prompt-mode",
-        choices=["real_0_5", "syn_0_3"],
-        default=os.getenv("PROMPT_MODE", "real_0_5"),
-        help="real_0_5=与REAL一致的0-5分prompt（默认）；syn_0_3=原版MMBench-Video 0-3分prompt",
+        choices=["unified_all_0_5", "real_0_5", "syn_0_3"],
+        default=os.getenv("PROMPT_MODE", "unified_all_0_5"),
+        help="unified_all_0_5（默认）使用题型和开放题要点；real_0_5 为兼容别名；syn_0_3 使用历史规则",
     )
     parser.add_argument(
         "--ratios",
@@ -584,10 +571,12 @@ def main() -> None:
         print("未匹配到任何待评估 Excel 文件，请检查 --models 或 --ratios 参数。", file=sys.stderr)
         sys.exit(1)
 
-    max_score = 5 if args.prompt_mode == "real_0_5" else 3
+    if args.prompt_mode == "real_0_5":
+        args.prompt_mode = "unified_all_0_5"
+    max_score = 3 if args.prompt_mode == "syn_0_3" else 5
     prompt_file = (
         PROMPTS_DIR / "real_judge_prompt_0_5.txt"
-        if args.prompt_mode == "real_0_5"
+        if args.prompt_mode == "unified_all_0_5"
         else PROMPTS_DIR / "syn_mmbench_prompt_0_3.txt"
     )
     single_system_prompt = prompt_file.read_text(encoding="utf-8").strip()
